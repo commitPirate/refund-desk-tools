@@ -46,4 +46,4 @@ pointed at the test world, and `provider_target.py destroy` deletes it afterward
 docker compose up --build   # Postgres seeded from db/schema.sql, tools on localhost:18090
 ```
 
-Tests run against that database: `docker compose exec api sh -c "pip install pytest httpx && pytest"`.
+Tests run against that database: `docker compose exec tools-api sh -c "pip install pytest httpx && pytest"`.
