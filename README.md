@@ -26,6 +26,17 @@ the refund window is 30 days after delivery.
 | O-105 | C-003 | Desk lamp | $46.00 | cancelled | refused |
 | O-106 | C-003 | Backpack | $74.00 | delivered 2026-11-28 | eligible |
 
+## Environment backed
+
+The repo can also create its own temporary agent instead of copying an existing one.
+`provider_target.py provision` creates a refund desk agent on Vapi or Retell with the three tools
+pointed at the test world, and `provider_target.py destroy` deletes it afterwards.
+
+| Provider | Lifecycle manifest | Key it needs |
+|---|---|---|
+| Vapi | `alk.yaml` (the default) | `VAPI_API_KEY` |
+| Retell | `alk.retell.yaml` | `RETELL_API_KEY` |
+
 ## Run
 
 ```bash
