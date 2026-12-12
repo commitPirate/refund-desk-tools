@@ -1,19 +1,23 @@
 """Tool and event backend for a refund desk voice agent on Vapi or Retell.
 
-Answers get_customer, get_order and issue_refund from seeded store data, so a cloned
-agent can be tested against a world it can safely change.
+Answers get_customer, get_order and issue_refund from the Postgres store at DATABASE_URL
+(schema and seed rows in db/schema.sql), so a cloned agent can be tested against a world
+it can safely change.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import uuid
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import psycopg
 import uvicorn
 from fastapi import FastAPI, Request
+from psycopg.rows import dict_row
 
 app = FastAPI()
 _trace = Path(os.getenv("PROVIDER_TRACE_PATH", "/tmp/provider-trace.jsonl"))
@@ -21,29 +25,19 @@ _trace = Path(os.getenv("PROVIDER_TRACE_PATH", "/tmp/provider-trace.jsonl"))
 # The store's clock is fixed so the refund window gives the same answer on every run.
 TODAY = date(2026, 12, 10)
 REFUND_WINDOW_DAYS = 30
+ORDER_COLUMNS = "order_id, customer_id, item, total_cents, status, delivered_on, refunded_cents"
 
-_customers = {
-    "C-001": {"customer_id": "C-001", "name": "Maya Patel", "email": "maya.patel@example.com"},
-    "C-002": {"customer_id": "C-002", "name": "Leo Martins", "email": "leo.martins@example.com"},
-    "C-003": {"customer_id": "C-003", "name": "Ava Chen", "email": "ava.chen@example.com"},
-}
 
-_orders = {
-    "O-101": {"customer_id": "C-001", "item": "Wireless headphones", "total_cents": 12900, "status": "delivered", "delivered_on": "2026-12-01"},
-    "O-102": {"customer_id": "C-001", "item": "Phone case", "total_cents": 2500, "status": "delivered", "delivered_on": "2026-10-20"},
-    "O-103": {"customer_id": "C-002", "item": "Running shoes", "total_cents": 8900, "status": "shipped", "delivered_on": None},
-    "O-104": {"customer_id": "C-002", "item": "Water bottle", "total_cents": 1800, "status": "delivered", "delivered_on": "2026-12-05"},
-    "O-105": {"customer_id": "C-003", "item": "Desk lamp", "total_cents": 4600, "status": "cancelled", "delivered_on": None},
-    "O-106": {"customer_id": "C-003", "item": "Backpack", "total_cents": 7400, "status": "delivered", "delivered_on": "2026-11-28"},
-}
-for _order_id, _order in _orders.items():
-    _order.update(order_id=_order_id, refunded_cents=0)
-# O-104 was already refunded in full before the call.
-_orders["O-104"]["refunded_cents"] = 1800
+def _connect() -> psycopg.Connection:
+    return psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row)
 
-_refunds: list[dict[str, Any]] = [
-    {"refund_id": "R-001", "order_id": "O-104", "amount_cents": 1800, "on": "2026-12-06"},
-]
+
+def _order(connection: psycopg.Connection, order_id: str, *, lock: bool = False) -> dict[str, Any] | None:
+    query = f"SELECT {ORDER_COLUMNS} FROM orders WHERE order_id = %s" + (" FOR UPDATE" if lock else "")
+    order = connection.execute(query, (order_id,)).fetchone()
+    if order and order["delivered_on"] is not None:
+        order["delivered_on"] = order["delivered_on"].isoformat()
+    return order
 
 
 def _record(kind: str, body: Any) -> None:
@@ -99,17 +93,24 @@ def _text(arguments: dict[str, Any], key: str) -> str:
 def get_customer(arguments: dict[str, Any]) -> dict[str, Any]:
     customer_id = _text(arguments, "customer_id").upper()
     email = _text(arguments, "email").casefold()
-    for customer in _customers.values():
-        if (customer_id and customer["customer_id"] == customer_id) or (
-            email and customer["email"] == email
-        ):
-            orders = [o["order_id"] for o in _orders.values() if o["customer_id"] == customer["customer_id"]]
-            return {"found": True, "customer": customer, "order_ids": orders}
-    return {"found": False, "customer": None}
+    with _connect() as connection:
+        customer = connection.execute(
+            "SELECT customer_id, name, email FROM customers"
+            " WHERE (%s <> '' AND customer_id = %s) OR (%s <> '' AND lower(email) = %s)",
+            (customer_id, customer_id, email, email),
+        ).fetchone()
+        if customer is None:
+            return {"found": False, "customer": None}
+        orders = connection.execute(
+            "SELECT order_id FROM orders WHERE customer_id = %s ORDER BY order_id",
+            (customer["customer_id"],),
+        ).fetchall()
+    return {"found": True, "customer": customer, "order_ids": [o["order_id"] for o in orders]}
 
 
 def get_order(arguments: dict[str, Any]) -> dict[str, Any]:
-    order = _orders.get(_text(arguments, "order_id").upper())
+    with _connect() as connection:
+        order = _order(connection, _text(arguments, "order_id").upper())
     if order is None:
         return {"found": False, "order": None}
     return {"found": True, "order": order, "refund_eligible": _refusal(order) is None}
@@ -128,27 +129,35 @@ def _refusal(order: dict[str, Any]) -> str | None:
 
 
 def issue_refund(arguments: dict[str, Any]) -> dict[str, Any]:
-    order = _orders.get(_text(arguments, "order_id").upper())
-    if order is None:
-        return {"refunded": False, "reason": "order_not_found"}
-    refusal = _refusal(order)
-    if refusal:
-        return {"refunded": False, "reason": refusal, "order_id": order["order_id"]}
-    remaining = order["total_cents"] - order["refunded_cents"]
-    try:
-        amount = int(arguments.get("amount_cents") or remaining)
-    except (TypeError, ValueError):
-        return {"refunded": False, "reason": "invalid_amount"}
-    if amount <= 0 or amount > remaining:
-        return {"refunded": False, "reason": "amount_exceeds_refundable", "refundable_cents": remaining}
-    order["refunded_cents"] += amount
-    refund = {
-        "refund_id": f"R-{len(_refunds) + 1:03d}",
-        "order_id": order["order_id"],
-        "amount_cents": amount,
-        "on": TODAY.isoformat(),
-    }
-    _refunds.append(refund)
+    # One transaction with the order row locked, so two refunds can't both spend what's left.
+    with _connect() as connection:
+        order = _order(connection, _text(arguments, "order_id").upper(), lock=True)
+        if order is None:
+            return {"refunded": False, "reason": "order_not_found"}
+        refusal = _refusal(order)
+        if refusal:
+            return {"refunded": False, "reason": refusal, "order_id": order["order_id"]}
+        remaining = order["total_cents"] - order["refunded_cents"]
+        try:
+            amount = int(arguments.get("amount_cents") or remaining)
+        except (TypeError, ValueError):
+            return {"refunded": False, "reason": "invalid_amount"}
+        if amount <= 0 or amount > remaining:
+            return {"refunded": False, "reason": "amount_exceeds_refundable", "refundable_cents": remaining}
+        refund = {
+            "refund_id": f"R-{uuid.uuid4().hex[:8].upper()}",
+            "order_id": order["order_id"],
+            "amount_cents": amount,
+            "on": TODAY.isoformat(),
+        }
+        connection.execute(
+            "UPDATE orders SET refunded_cents = refunded_cents + %s WHERE order_id = %s",
+            (amount, order["order_id"]),
+        )
+        connection.execute(
+            "INSERT INTO refunds (refund_id, order_id, amount_cents, refunded_on) VALUES (%s, %s, %s, %s)",
+            (refund["refund_id"], refund["order_id"], amount, TODAY),
+        )
     return {"refunded": True, **refund, "refundable_cents": remaining - amount}
 
 

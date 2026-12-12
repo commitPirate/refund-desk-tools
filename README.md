@@ -1,7 +1,7 @@
 # Refund desk tools
 
 A small tool server for a refund desk voice agent on Vapi or Retell. It answers the agent's three
-tools from seeded store data, so a copy of the agent can be tested without touching a real store.
+tools from a Postgres store, so a copy of the agent can be tested without touching a real one.
 
 | Tool | Route | Arguments |
 |---|---|---|
@@ -13,6 +13,9 @@ Provider events go to `POST /provider/events`. Both request shapes work: Retell'
 `{"name", "args", "call"}` and Vapi's `message.toolCallList`, answered with `results`.
 
 ## Seeded data
+
+The tables and seed rows are in `db/schema.sql` (`customers`, `orders`, `refunds`). The server
+reads the store at `DATABASE_URL`, and a refund writes both an `orders` update and a `refunds` row.
 
 Three customers (`C-001` to `C-003`) and six orders. The store's date is fixed at 2026-12-10 and
 the refund window is 30 days after delivery.
@@ -40,8 +43,7 @@ pointed at the test world, and `provider_target.py destroy` deletes it afterward
 ## Run
 
 ```bash
-pip install -r requirements.txt
-python agent.py          # listens on $PORT, default 8080
+docker compose up --build   # Postgres seeded from db/schema.sql, tools on localhost:18090
 ```
 
-Tests: `pip install pytest httpx && pytest`.
+Tests run against that database: `docker compose exec api sh -c "pip install pytest httpx && pytest"`.

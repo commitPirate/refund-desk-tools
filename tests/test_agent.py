@@ -1,15 +1,23 @@
-import importlib
 import json
+import os
+from pathlib import Path
 
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
+
+SCHEMA = Path(__file__).resolve().parents[1] / "db" / "schema.sql"
 
 
 @pytest.fixture
 def client():
+    if not os.getenv("DATABASE_URL"):
+        pytest.skip("needs DATABASE_URL: run `docker compose up -d postgres` and point it there")
+    with psycopg.connect(os.environ["DATABASE_URL"]) as connection:
+        connection.execute("DROP TABLE IF EXISTS refunds, orders, customers")
+        connection.execute(SCHEMA.read_text())  # fresh seeded rows per test
     import agent
 
-    importlib.reload(agent)  # fresh seeded data per test
     return TestClient(agent.app)
 
 
